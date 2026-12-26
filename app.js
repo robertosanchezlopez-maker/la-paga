@@ -28,21 +28,158 @@ let S = null, tab = '', sel = '', periodo = '', abiertas = false, ocupado = fals
 async function llamar(cuerpo) {
   if (window.DEMO) return window.DEMO.llamar(cuerpo);
   // Sin cabeceras propias: Apps Script no admite la comprobación previa de CORS.
-  const r = await fetch(window.CONFIG.API_URL, { method: 'POST', body: JSON.stringify({ token: guardado.get(K), ...cuerpo }) });
+  const r = await fetch(window.CONFIG.API_URL, { method: 'POST', keepalive: true, body: JSON.stringify({ token: guardado.get(K), ...cuerpo }) });
   return r.json();
 }
 
+/* Marcar, aprobar y deshacer se pintan al momento y se envían por detrás, en orden.
+   `base` es lo último que ha confirmado el servidor; lo que se ve es `base` con la cola aplicada encima. */
+let base = null, cola = [], envio = null, vez = 0;
+const KE = K + '_estado', KC = K + '_cola';
+const copia = o => JSON.parse(JSON.stringify(o));
+const hoyAqui = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid' }).format(new Date());
+const dos = n => Math.round((n + (n < 0 ? -1e-9 : 1e-9)) * 100) / 100;
+const total = l => dos(l.reduce((s, x) => s + x.importe, 0));
+const pendientes = () => cola.filter(c => c.accion !== 'estado');
+
+const periodosDe = h => [[h.actual, mas(S.hoy, -1)], ...h.porPagar.map(r => [r, S.hoy])];
+function cuentas(r) {
+  r.descuento = Math.min(r.bruto, r.maximo);
+  r.totalExtras = total(r.extras.filter(x => x.estado === 'aprobada'));
+  r.pendientes = r.extras.filter(x => x.estado === 'pendiente').length;
+  r.total = Math.max(0, dos(r.base - r.descuento + r.totalExtras + r.totalAjustes));
+}
+const mia = d => S.tareas.find(t => t.tarea === d.tarea && t.fecha === d.fecha);
+
+const AL_MOMENTO = {
+  estado() {},
+  marcar(d) { const t = mia(d); if (t && !['validada', 'perdonada'].includes(t.estado)) t.estado = 'hecha'; },
+  desmarcar(d) { const t = mia(d); if (t && t.estado === 'hecha') t.estado = ''; },
+  extra(d) {
+    const x = S.extras.find(e => e.id === d.tarea);
+    if (!x || x.cogido) return;
+    x.cogido = { mio: true, estado: 'pendiente', id: '' };
+    S.hija.actual.extras.push({ id: '', tarea: x.id, titulo: x.titulo, fecha: S.hoy, importe: x.importe, estado: 'pendiente', nota: '' });
+  },
+  quitarExtra(d) {
+    const x = S.extras.find(e => e.id === d.tarea), l = S.hija.actual.extras;
+    if (!x?.cogido?.mio) return;
+    const i = l.findIndex(e => e.estado === 'pendiente' && (x.cogido.id ? e.id === x.cogido.id : e.tarea === x.id));
+    if (i >= 0) l.splice(i, 1);
+    x.cogido = null;
+  },
+  resolver(d) {
+    const h = S.hijas.find(x => x.id === d.persona), es = t => t.tarea === d.tarea && t.fecha === d.fecha;
+    if (!h) return;
+    const t = h.tareas.find(es), nuevo = x => d.estado || (x.marcada ? 'hecha' : '');
+    if (t) t.estado = nuevo(t);
+    periodosDe(h).forEach(([r, limite]) => {
+      if (d.fecha < r.ini || d.fecha > r.fin) return;
+      let l = r.tareas.find(es);
+      if (!l && t) r.tareas.push(l = { ...t });
+      if (!l) return;
+      l.estado = nuevo(l); l.rechazada = l.estado === 'rechazada';
+      r.perdonadas = r.tareas.filter(x => x.estado === 'perdonada');
+      r.faltas = r.tareas.filter(x => x.rechazada || (!x.estado && x.fecha < limite));
+      r.abiertas = r.tareas.filter(x => !x.estado && x.fecha === S.hoy).map(x => x.titulo);
+      r.bruto = total(r.faltas);
+      cuentas(r);
+    });
+  },
+  revisar(d) {
+    S.revisar = S.revisar.filter(x => x.id !== d.id);
+    S.hijas.forEach(h => {
+      let x;
+      periodosDe(h).forEach(([r]) => {
+        const y = r.extras.find(e => e.id === d.id);
+        if (!y) return;
+        x = y; y.estado = d.estado; y.nota = d.estado === 'rechazada' ? d.nota || '' : '';
+        cuentas(r);
+      });
+      if (x && d.estado === 'pendiente') S.revisar.push({ id: x.id, titulo: x.titulo, importe: x.importe, fecha: x.fecha, persona: h.id, quien: h.nombre });
+    });
+  },
+};
+
+function guardarCola() {
+  if (window.DEMO) return;
+  const l = pendientes();
+  guardado.set(KC, l.length ? JSON.stringify({ dia: hoyAqui(), l }) : null);
+}
+function confirmar(estado) { base = estado; if (!window.DEMO) guardado.set(KE, JSON.stringify(estado)); }
+function recomponer() {
+  if (!base) return;
+  S = copia(base);
+  cola.forEach(c => AL_MOMENTO[c.accion](c.datos || {}));
+  pintar();
+}
+function olvidar() {
+  vez++; cola = []; envio = null; base = S = null; ocupado = false; pintado = '';
+  document.body.classList.remove('ocupado');
+  [K, KE, KC].forEach(k => guardado.set(k, null));
+}
+
+function rapida(accion, datos) {
+  cola.push({ accion, datos });
+  guardarCola();
+  recomponer();
+  vaciar();
+  return true;
+}
+function refrescar() {
+  if (!cola.some(c => c.accion === 'estado')) cola.push({ accion: 'estado' });
+  return vaciar();
+}
+/** Envía la cola. Devuelve false si se queda algo sin enviar por falta de conexión. */
+function vaciar() { return envio ||= enviar(vez).finally(() => { envio = null; }); }
+
+let otra;
+async function enviar(mi) {
+  clearTimeout(otra);
+  while (cola.length) {
+    const c = cola[0];
+    if (c.accion === 'quitarExtra' && !c.datos.id) c.datos.id = base.extras.find(x => x.id === c.datos.tarea)?.cogido?.id || '';
+    let r;
+    try { r = await llamar({ accion: c.accion, datos: c.datos }); } catch { r = null; }
+    if (mi !== vez) return false;
+    if (!r) {
+      c.repetida = true;
+      if (base) { pintar(); avisar(pendientes().length ? 'Sin conexión. Lo guardo en cuanto vuelva.' : 'Sin conexión. Puede que esto no esté al día.'); }
+      else pantallaEntrada('No hay conexión. Prueba otra vez.', 'Reintentar');
+      otra = setTimeout(vaciar, 8000);
+      return false;
+    }
+    if (!r.ok && r.codigo === 'sesion') { olvidar(); pantallaEntrada(r.error); return false; }
+    cola.shift();
+    guardarCola();
+    if (r.estado) confirmar(r.estado);
+    if (!r.ok) {
+      // Si se cortó justo al guardar un extra, el segundo intento dice que ya está hecho: no es un error.
+      const repe = c.repetida && c.accion === 'extra';
+      if (!repe) avisar(r.error);
+      if (c.accion !== 'estado' && !cola.some(x => x.accion === 'estado')) cola.push({ accion: 'estado' });
+      if (!base) { pantallaEntrada(r.error, 'Reintentar'); return false; }
+    }
+    recomponer();
+  }
+  return true;
+}
+
+/** Lo que mueve dinero o cambia la configuración sí espera a que el servidor lo confirme. */
 async function hacer(accion, datos) {
   if (ocupado) return false;
   ocupado = true;
   document.body.classList.add('ocupado');
-  let r;
-  try { r = await llamar({ accion, datos }); } catch { r = { ok: false, error: 'No hay conexión. Prueba otra vez.' }; }
+  const mi = vez;
+  let r = null;
+  if (await vaciar()) { try { r = await llamar({ accion, datos }); } catch { /* sin conexión */ } }
+  if (mi !== vez) return false;
+  r ||= { ok: false, error: 'No hay conexión. Prueba otra vez.' };
   ocupado = false;
   document.body.classList.remove('ocupado');
-  if (r.estado) S = r.estado;
-  if (!r.ok && r.codigo === 'sesion') { guardado.set(K, null); S = null; pantallaEntrada(r.error); return false; }
-  if (S) pintar(); else pantallaEntrada(r.error);
+  if (!r.ok && r.codigo === 'sesion') { olvidar(); pantallaEntrada(r.error); return false; }
+  if (r.estado) confirmar(r.estado);
+  recomponer();
   if (!r.ok) avisar(r.error);
   return r.ok;
 }
@@ -69,15 +206,16 @@ function irAGoogle() {
   }));
 }
 
-function pantallaEntrada(error) {
+function pantallaEntrada(error, boton) {
+  pintado = '';
   $('#dlg').close();
   $('#app').innerHTML = `<div class="entrada"><img src="${window.CONFIG?.CLAVE ? '../' : ''}icono-192.png" alt=""><h1>La paga</h1>
-    <p>${esc(error || 'Entra con tu cuenta de Google de casa.')}</p><button id="entrar">Entrar con Google</button></div>`;
-  $('#entrar').onclick = irAGoogle;
+    <p>${esc(error || 'Entra con tu cuenta de Google de casa.')}</p><button id="entrar">${boton || 'Entrar con Google'}</button></div>`;
+  $('#entrar').onclick = boton ? () => { $('#entrar').textContent = 'Abriendo…'; refrescar(); } : irAGoogle;
 }
 
 async function arrancar() {
-  if (window.DEMO) return hacer('estado');
+  if (window.DEMO) return refrescar();
   if (!window.CONFIG?.API_URL || !window.CONFIG?.CLIENT_ID) {
     $('#app').innerHTML = '<p class="espera">Falta rellenar config.js. Mira la guía.</p>';
     return;
@@ -91,13 +229,27 @@ async function arrancar() {
     try {
       const r = await llamar({ accion: 'entrar', code: q.get('code') });
       if (!r.ok) return pantallaEntrada(r.error);
+      olvidar();
       guardado.set(K, r.token);
-      S = r.estado;
-      return pintar();
+      confirmar(r.estado);
+      return recomponer();
     } catch { return pantallaEntrada('No hay conexión. Prueba otra vez.'); }
   }
   if (!guardado.get(K)) return pantallaEntrada();
-  hacer('estado');
+  // Lo último que se vio hoy se enseña ya, mientras llega lo nuevo.
+  const leido = k => { try { return JSON.parse(guardado.get(k)); } catch { return null; } };
+  const e = leido(KE), c = leido(KC);
+  if (e?.hoy === hoyAqui()) base = e;
+  if (c) {
+    // Un extra que se quedó sin enviar otro día contaría en el día equivocado.
+    cola = c.l.filter(x => c.dia === hoyAqui() || !/xtra$/.test(x.accion));
+    if (cola.length < c.l.length) avisar('Un extra de otro día no llegó a guardarse. Díselo a tus padres.');
+    guardarCola();
+    // Sin una base de hoy, primero se pide y luego se aplica lo pendiente.
+    if (!base) cola.unshift({ accion: 'estado' });
+  }
+  recomponer();
+  refrescar();
 }
 
 /* ---------- Piezas ---------- */
@@ -135,7 +287,7 @@ function historial(p, padre) {
   return p.pagos.length ? `<h2>Ya pagado</h2><ul>${p.pagos.map((x, i) => `<li><div>${esc(nombrePeriodo({ periodo: utc(x.fin) - utc(x.inicio) > 8 * 864e5 ? 'mensual' : 'semanal' }, { ini: x.inicio, fin: x.fin }))}<small>Descuentos −${eur(x.descuentos)}, extras +${eur(x.extras)}</small></div><span class="eur">${eur(x.total)}</span>${padre && !i ? '<button data-d="deshacerPago">Deshacer</button>' : ''}</li>`).join('')}</ul>` : '';
 }
 
-/* ---------- Pantallas de las hijas ---------- */
+/* ---------- Pantallas de las hijas: cada una ve solo lo suyo ---------- */
 
 function tareaHija(t) {
   const vale = t.estado === 'validada', hecha = t.estado === 'hecha' || vale, no = t.estado === 'rechazada';
@@ -153,8 +305,8 @@ function verHija() {
       || (espera(h) ? '' : '<p class="vacio">Hoy no te toca nada.</p>')),
     extras: () => '<h2>Extras de la casa</h2><p class="nota">Son voluntarios. Suman cuando los aprueban tus padres.</p><ul>' + (S.extras.map(x => {
       const c = x.cogido, si = c && c.mio && c.estado === 'pendiente';
-      return `<li><div>${esc(x.titulo)}<small>${c ? (c.mio ? (si ? 'Pendiente de aprobar' : 'Aprobado') : 'Ya lo ha hecho ' + esc(c.quien)) : x.cuando === 'semana' ? 'Una vez por semana' : 'Una vez al día'}</small></div><span class="eur s">+${eur(x.importe)}</span>
-        ${espera(h) ? '' : !c ? `<button class="pri" data-a="extra" data-tarea="${esc(x.id)}">Hecho</button>` : si ? `<button data-a="quitarExtra" data-id="${esc(c.id)}">Quitar</button>` : ''}</li>`;
+      return `<li><div>${esc(x.titulo)}<small>${c ? (c.mio ? (si ? 'Pendiente de aprobar' : 'Aprobado') : 'Ya está hecho') : x.cuando === 'semana' ? 'Una vez por semana' : 'Una vez al día'}</small></div><span class="eur s">+${eur(x.importe)}</span>
+        ${espera(h) ? '' : !c ? `<button class="pri" data-a="extra" data-tarea="${esc(x.id)}">Hecho</button>` : si ? `<button data-a="quitarExtra" data-tarea="${esc(x.id)}" data-id="${esc(c.id)}">Quitar</button>` : ''}</li>`;
     }).join('') || '<li>No hay extras ahora mismo.</li>') + '</ul>',
     paga: () => h.porPagar.map(r => `<div class="cobro">${r.fin >= S.hoy ? 'Hoy cobras' : 'Te deben'}: ${esc(nombrePeriodo(h, r).toLowerCase())}<br><strong>${eur(r.total)}</strong></div>`).join('') + detalle(h.actual) + historial(h),
   };
@@ -198,7 +350,7 @@ function verPadre() {
 
 const cambiar = (id, f) => `<button data-d="decidir" data-persona="${esc(id)}" data-tarea="${esc(f.tarea)}" data-fecha="${f.fecha}" data-estado="${f.estado}" data-titulo="${esc(f.titulo)}">Cambiar</button>`;
 const boton = (h, t, e, txt) => `<button data-a="resolver" data-persona="${esc(h.id)}" data-tarea="${esc(t.tarea)}" data-fecha="${t.fecha}" data-estado="${e}">${txt}</button>`;
-const salir = () => window.DEMO ? '' : '<button class="txt" data-d="salir">Salir</button>';
+const salir = () => (pendientes().length ? '<small class="guard">Guardando…</small>' : '') + (window.DEMO ? '' : '<button class="txt" data-d="salir">Salir</button>');
 const menu = l => `<nav aria-label="Secciones">${l.map(([k, t]) => `<button data-tab="${k}" aria-current="${k === tab}">${t}</button>`).join('')}</nav>`;
 function cuando(t) {
   if (t.tipo === 'extra') return t.cuando === 'semana' ? 'Una vez por semana' : 'Una vez al día';
@@ -216,7 +368,13 @@ function ventana(titulo, dentro, boton, alGuardar, extra = '') {
   $('#cerrar').onclick = () => d.close();
   $('form', d).onsubmit = async e => {
     e.preventDefault();
-    if (await alGuardar(Object.fromEntries(new FormData(e.target)), new FormData(e.target))) d.close();
+    const g = $('[type=submit]', d), txt = g.textContent, f = new FormData(e.target);
+    if (g.disabled) return;
+    g.disabled = true;
+    const p = alGuardar(Object.fromEntries(f), f);
+    if (p instanceof Promise) g.textContent = 'Guardando…';
+    if (await p) d.close();
+    g.disabled = false; g.textContent = txt;
   };
   if (!d.open) d.showModal();
 }
@@ -224,10 +382,11 @@ const opc = (l, v) => l.map(([k, t]) => `<option value="${esc(k)}" ${k === v ? '
 
 const VENTANAS = {
   salir: () => ventana('¿Salir de la app?', '<p>Tendrás que volver a entrar con Google.</p>', 'Salir', async () => {
+    if (!await vaciar() && pendientes().length) { avisar('Sin conexión y con cambios sin guardar. Prueba más tarde.'); return false; }
     try { await llamar({ accion: 'salir' }); } catch { /* se borra igual en este móvil */ }
-    guardado.set(K, null); S = null; tab = ''; pantallaEntrada(); return false;
+    olvidar(); tab = ''; pantallaEntrada(); return false;
   }),
-  rechazar: b => ventana('No vale', '<label for="nota">Motivo, si quieres ponerlo</label><input id="nota" name="nota" maxlength="200">', 'No aprobar', f => hacer('revisar', { id: b.dataset.id, estado: 'rechazada', nota: f.nota })),
+  rechazar: b => ventana('No vale', '<label for="nota">Motivo, si quieres ponerlo</label><input id="nota" name="nota" maxlength="200">', 'No aprobar', f => rapida('revisar', { id: b.dataset.id, estado: 'rechazada', nota: f.nota })),
   pagar: () => {
     const h = S.hijas.find(x => x.id === sel), r = h.porPagar[0];
     ventana('Pagar a ' + esc(h.nombre), `<p>${esc(nombrePeriodo(h, r))}</p><div class="gran" style="font-size:52px">${eur(r.total)}</div>
@@ -242,7 +401,7 @@ const VENTANAS = {
       ['', 'Sin decidir', 'Vuelve a como estaba']];
     const ahora = DECIDIDO[estado] ? estado : '';
     ventana(esc(titulo), `<p class="nota">${dia(fecha)}</p><div class="ops">${ops.map(([k, t, n], i) => `<label><input type="radio" id="o${i}" name="estado" value="${k}" ${k === ahora ? 'checked' : ''}><span>${t}<small>${n}</small></span></label>`).join('')}</div>`, 'Guardar',
-      f => hacer('resolver', { persona, tarea, fecha, estado: f.estado }));
+      f => rapida('resolver', { persona, tarea, fecha, estado: f.estado }));
   },
   deshacerPago: () => {
     const h = S.hijas.find(x => x.id === sel), x = h.pagos[0];
@@ -289,22 +448,28 @@ const VENTANAS = {
 
 /* ---------- Pintar y escuchar ---------- */
 
-function pintar() { $('#app').innerHTML = S.yo.rol === 'padre' ? verPadre() : verHija(); }
+let pintado = '';
+function pintar() {
+  const h = S.yo.rol === 'padre' ? verPadre() : verHija();
+  if (h !== pintado) $('#app').innerHTML = pintado = h; // si nada ha cambiado, no se toca la pantalla
+}
 
 $('#app').addEventListener('click', e => {
   const b = e.target.closest('button');
-  if (!b || ocupado) return;
+  if (!b) return;
   const { a, d, tab: t, sel: s, ...datos } = b.dataset;
+  if (ocupado && !t && !s) return;
   if (t) { tab = t; periodo = ''; abiertas = false; pintar(); scrollTo(0, 0); }
   else if (s) { sel = s; periodo = ''; pintar(); }
   else if (d) VENTANAS[d](b);
-  else if (a) hacer(a, datos);
+  else if (a) rapida(a, datos);
 });
 $('#app').addEventListener('change', e => { if (e.target.id === 'cual') { periodo = e.target.value; pintar(); } });
 $('#app').addEventListener('toggle', e => { if (e.target.tagName === 'DETAILS') abiertas = e.target.open; }, true);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && S && !ocupado && !$('#dlg').open && !window.DEMO) hacer('estado');
+  if (!document.hidden && base && !ocupado && !window.DEMO) refrescar();
 });
-window.PAGA = { reiniciar() { tab = ''; S = null; $('#dlg').close(); arrancar(); } };
+addEventListener('online', () => { if (cola.length) vaciar(); });
+window.PAGA = { reiniciar() { olvidar(); tab = ''; $('#dlg').close(); arrancar(); }, ver: () => ({ S, base, cola }) };
 arrancar();
 }
