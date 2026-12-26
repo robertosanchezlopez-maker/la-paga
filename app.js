@@ -8,6 +8,10 @@ const fmt = (f, o) => utc(f).toLocaleDateString('es-ES', { timeZone: 'UTC', ...o
 const dia = f => fmt(f, { weekday: 'short', day: 'numeric', month: 'short' });
 const may = t => t[0].toUpperCase() + t.slice(1);
 const mas = (f, n) => new Date(utc(f).getTime() + n * 864e5).toISOString().slice(0, 10);
+const cobro = () => ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'][S.cobro ?? 5];
+const juntos = l => l.length > 1 ? l.slice(0, -1).join(', ') + ' y ' + l.at(-1) : l[0] || '';
+// Dos familias en la misma dirección no comparten sesión.
+const K = 'paga_token' + (window.CONFIG?.CLAVE || ''), IDA = 'paga_ida' + (window.CONFIG?.CLAVE || '');
 const LETRAS = [['1', 'L'], ['2', 'M'], ['3', 'X'], ['4', 'J'], ['5', 'V'], ['6', 'S'], ['0', 'D']];
 const DECIDIDO = { validada: 'validada', rechazada: 'no valía', perdonada: 'perdonada' };
 const TIC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 13 4.500 4.500L19 7"/></svg>';
@@ -22,7 +26,7 @@ let S = null, tab = '', sel = '', periodo = '', abiertas = false, ocupado = fals
 async function llamar(cuerpo) {
   if (window.DEMO) return window.DEMO.llamar(cuerpo);
   // Sin cabeceras propias: Apps Script no admite la comprobación previa de CORS.
-  const r = await fetch(window.CONFIG.API_URL, { method: 'POST', body: JSON.stringify({ token: guardado.get('paga_token'), ...cuerpo }) });
+  const r = await fetch(window.CONFIG.API_URL, { method: 'POST', body: JSON.stringify({ token: guardado.get(K), ...cuerpo }) });
   return r.json();
 }
 
@@ -35,7 +39,7 @@ async function hacer(accion, datos) {
   ocupado = false;
   document.body.classList.remove('ocupado');
   if (r.estado) S = r.estado;
-  if (!r.ok && r.codigo === 'sesion') { guardado.set('paga_token', null); S = null; pantallaEntrada(r.error); return false; }
+  if (!r.ok && r.codigo === 'sesion') { guardado.set(K, null); S = null; pantallaEntrada(r.error); return false; }
   if (S) pintar(); else pantallaEntrada(r.error);
   if (!r.ok) avisar(r.error);
   return r.ok;
@@ -56,7 +60,7 @@ const aqui = () => location.origin + location.pathname.replace(/index\.html$/, '
 
 function irAGoogle() {
   const estado = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
-  guardado.set('paga_ida', estado);
+  guardado.set(IDA, estado);
   location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
     client_id: window.CONFIG.CLIENT_ID, redirect_uri: aqui(), response_type: 'code', scope: 'openid email',
     state: estado, prompt: 'select_account',
@@ -65,7 +69,7 @@ function irAGoogle() {
 
 function pantallaEntrada(error) {
   $('#dlg').close();
-  $('#app').innerHTML = `<div class="entrada"><img src="icono-192.png" alt=""><h1>La paga</h1>
+  $('#app').innerHTML = `<div class="entrada"><img src="${window.CONFIG?.CLAVE ? '../' : ''}icono-192.png" alt=""><h1>La paga</h1>
     <p>${esc(error || 'Entra con tu cuenta de Google de casa.')}</p><button id="entrar">Entrar con Google</button></div>`;
   $('#entrar').onclick = irAGoogle;
 }
@@ -78,19 +82,19 @@ async function arrancar() {
   }
   const q = new URLSearchParams(location.search);
   if (q.has('code') || q.has('error')) {
-    const vale = q.get('state') && q.get('state') === guardado.get('paga_ida');
-    guardado.set('paga_ida', null);
+    const vale = q.get('state') && q.get('state') === guardado.get(IDA);
+    guardado.set(IDA, null);
     history.replaceState(null, '', aqui());
     if (!q.has('code') || !vale) return pantallaEntrada('No se ha completado la entrada. Prueba otra vez.');
     try {
       const r = await llamar({ accion: 'entrar', code: q.get('code') });
       if (!r.ok) return pantallaEntrada(r.error);
-      guardado.set('paga_token', r.token);
+      guardado.set(K, r.token);
       S = r.estado;
       return pintar();
     } catch { return pantallaEntrada('No hay conexión. Prueba otra vez.'); }
   }
-  if (!guardado.get('paga_token')) return pantallaEntrada();
+  if (!guardado.get(K)) return pantallaEntrada();
   hacer('estado');
 }
 
@@ -122,7 +126,7 @@ function detalle(r, padre, id) {
     ${r.perdonadas.length ? `<h2>Perdonadas</h2><ul>${r.perdonadas.map(f => `<li><div>${esc(f.titulo)}<small>${dia(f.fecha)}, no descuenta</small></div>${padre ? cambiar(id, f) : ''}</li>`).join('')}</ul>` : ''}
     <h2>Extras</h2>${r.extras.length ? `<ul>${r.extras.map(x => `<li><div>${esc(x.titulo)}<small>${dia(x.fecha)}, ${ESTADO[x.estado].toLowerCase()}${x.nota ? ': ' + esc(x.nota) : ''}</small></div><span class="eur ${x.estado === 'aprobada' ? 's' : ''}">${x.estado === 'aprobada' ? '+' : ''}${eur(x.importe)}</span>${!padre ? '' : x.estado === 'pendiente' ? `<button data-tab="revisar">Revisar</button>` : `<button data-a="revisar" data-id="${esc(x.id)}" data-estado="pendiente">Deshacer</button>`}</li>`).join('')}</ul>` : '<p class="nota">Ninguno todavía.</p>'}
     ${r.ajustes.length ? `<h2>Ajustes</h2><ul>${r.ajustes.map(x => `<li><div>${esc(x.titulo)}<small>${dia(x.fecha)}</small></div><span class="eur ${x.importe > 0 ? 's' : 'r'}">${x.importe > 0 ? '+' : '−'}${eur(Math.abs(x.importe))}</span>${padre ? `<button data-a="quitarAjuste" data-id="${esc(x.id)}">Quitar</button>` : ''}</li>`).join('')}</ul>` : ''}
-    ${padre && r.tareas.length ? `<details ${abiertas ? 'open' : ''}><summary>Todas las tareas básicas (${r.tareas.length})</summary><ul>${r.tareas.slice().reverse().map(f => `<li><div>${esc(f.titulo)}<small>${dia(f.fecha)}, ${DECIDIDO[f.estado] || (f.estado ? 'marcada por ella' : 'sin marcar')}</small></div>${cambiar(id, f)}</li>`).join('')}</ul></details>` : ''}`;
+    ${padre && r.tareas.length ? `<details ${abiertas ? 'open' : ''}><summary>Todas las tareas básicas (${r.tareas.length})</summary><ul>${r.tareas.slice().reverse().map(f => `<li><div>${esc(f.titulo)}<small>${dia(f.fecha)}, ${DECIDIDO[f.estado] || (f.estado ? 'marcada, sin revisar' : 'sin marcar')}</small></div>${cambiar(id, f)}</li>`).join('')}</ul></details>` : ''}`;
 }
 
 function historial(p, padre) {
@@ -142,10 +146,10 @@ function verHija() {
   const h = S.hija, g = (t, l, n = '') => l.length ? `<h2>${t}</h2>${n}<ul>${l.map(tareaHija).join('')}</ul>` : '';
   const T = S.tareas, dias = T.filter(t => !t.semanal);
   const cuerpo = {
-    hoy: () => g('Hoy', dias.filter(t => t.fecha === S.hoy)) + g('Esta semana', T.filter(t => t.semanal && t.fecha >= S.hoy), '<p class="nota">Tienes hasta el viernes.</p>')
+    hoy: () => g('Hoy', dias.filter(t => t.fecha === S.hoy)) + g('Esta semana', T.filter(t => t.semanal && t.fecha >= S.hoy), '<p class="nota">Tienes hasta el ' + cobro() + '.</p>')
       + g('Se te pasó ayer', T.filter(t => t.fecha < S.hoy && !['hecha', 'validada', 'perdonada'].includes(t.estado)), '<p class="nota">Si la hiciste, márcala hoy. Mañana ya descuenta.</p>')
       || '<p class="vacio">Hoy no te toca nada.</p>',
-    extras: () => '<h2>Extras de la casa</h2><p class="nota">Son voluntarios. Suman cuando papá o mamá los aprueban.</p><ul>' + (S.extras.map(x => {
+    extras: () => '<h2>Extras de la casa</h2><p class="nota">Son voluntarios. Suman cuando los aprueban tus padres.</p><ul>' + (S.extras.map(x => {
       const c = x.cogido, si = c && c.mio && c.estado === 'pendiente';
       return `<li><div>${esc(x.titulo)}<small>${c ? (c.mio ? (si ? 'Pendiente de aprobar' : 'Aprobado') : 'Ya lo ha hecho ' + esc(c.quien)) : x.cuando === 'semana' ? 'Una vez por semana' : 'Una vez al día'}</small></div><span class="eur s">+${eur(x.importe)}</span>
         ${!c ? `<button class="pri" data-a="extra" data-tarea="${esc(x.id)}">Hecho</button>` : si ? `<button data-a="quitarExtra" data-id="${esc(c.id)}">Quitar</button>` : ''}</li>`;
@@ -161,7 +165,7 @@ function verHija() {
 
 function verPadre() {
   const una = S.hijas.find(h => h.id === sel) || S.hijas[0];
-  if (!una) return `<header class="cab"><h1>La paga</h1></header><main><p class="vacio">Añade a tus hijas en la pestaña Personas de la hoja.</p></main>`;
+  if (!una) return `<header class="cab"><h1>La paga</h1></header><main><p class="vacio">Añade a tus hijos en la pestaña Personas de la hoja.</p></main>`;
   sel = una.id;
   const periodos = [una.actual, ...una.porPagar.filter(r => r.ini !== una.actual.ini)];
   const visto = periodos.find(r => r.ini === periodo) || una.actual;
@@ -169,12 +173,12 @@ function verPadre() {
   const cuerpo = {
     revisar: () => `<h2>Extras por aprobar</h2>${n ? `<ul>${S.revisar.map(x => `<li style="flex-wrap:wrap"><div style="flex-basis:55%">${esc(x.titulo)}<small>${esc(x.quien)}, ${dia(x.fecha)}</small></div><span class="eur s">+${eur(x.importe)}</span>
       <span style="display:flex;gap:8px;width:100%"><button class="pri" style="flex:1" data-a="revisar" data-id="${esc(x.id)}" data-estado="aprobada">Aprobar</button><button style="flex:1" data-d="rechazar" data-id="${esc(x.id)}">No vale</button></span></li>`).join('')}</ul>` : '<p class="nota">Todo revisado.</p>'}`
-      + S.hijas.map(h => `<h2>${esc(h.nombre)}</h2><ul>${h.tareas.map(t => `<li class="rev"><div>${esc(t.titulo)}<small class="${t.estado === 'rechazada' ? 'rojo' : ''}">${t.fecha < S.hoy ? 'Ayer' : t.semanal ? 'Esta semana' : 'Hoy'}, ${DECIDIDO[t.estado] || (t.estado ? 'marcada por ella' : 'sin marcar')}</small></div>
+      + S.hijas.map(h => `<h2>${esc(h.nombre)}</h2><ul>${h.tareas.map(t => `<li class="rev"><div>${esc(t.titulo)}<small class="${t.estado === 'rechazada' ? 'rojo' : ''}">${t.fecha < S.hoy ? 'Ayer' : t.semanal ? 'Esta semana' : 'Hoy'}, ${DECIDIDO[t.estado] || (t.estado ? 'marcada, sin revisar' : 'sin marcar')}</small></div>
         ${DECIDIDO[t.estado] ? boton(h, t, '', 'Deshacer') : `<span>${boton(h, t, 'validada', 'Vale')}${boton(h, t, 'rechazada', 'No vale')}${boton(h, t, 'perdonada', 'Perdonar')}</span>`}</li>`).join('') || '<li>Sin tareas estos días.</li>'}</ul>`).join(''),
     paga: () => una.porPagar.map((r, i) => `<div class="cobro">${r.fin >= S.hoy ? 'Hoy toca pagar' : 'Sin pagar'}<div class="fila"><div>${esc(nombrePeriodo(una, r))}<br><strong>${eur(r.total)}</strong></div>${i ? '' : `<button class="pri" data-d="pagar">Pagar</button>`}</div></div>`).join('')
       + (periodos.length > 1 ? `<label for="cual">Ver</label><select id="cual">${periodos.map(r => `<option value="${r.ini}" ${r === visto ? 'selected' : ''}>${esc(nombrePeriodo(una, r))}</option>`).join('')}</select>` : '')
       + detalle(visto, true, una.id)
-      + `<div class="acc"><button data-d="ajuste">Añadir ajuste</button><button data-d="dias">Perdonar días</button><button data-d="config">Cambiar la paga</button></div>` + historial(una, true),
+      + `<div class="acc"><button data-d="extraPor">Apuntar extra</button><button data-d="ajuste">Añadir ajuste</button><button data-d="dias">Perdonar días</button><button data-d="config">Cambiar la paga</button></div>` + historial(una, true),
     tareas: () => ['basica', 'extra'].map(tipo => `<h2>${tipo === 'basica' ? 'Básicas' : 'Extras de la casa'}</h2><p class="nota">${tipo === 'basica' ? 'Si no las hacen, descuentan.' : 'Voluntarias. Si las hacen, suman.'}</p><ul>${S.tareas.filter(t => t.tipo === tipo).map(t => {
       const p = S.hijas.find(h => h.id === t.para);
       const suyas = S.hijas.filter(h => h.id in t.importes), iguales = new Set(Object.values(t.importes)).size < 2;
@@ -196,7 +200,7 @@ const salir = () => window.DEMO ? '' : '<button class="txt" data-d="salir">Salir
 const menu = l => `<nav aria-label="Secciones">${l.map(([k, t]) => `<button data-tab="${k}" aria-current="${k === tab}">${t}</button>`).join('')}</nav>`;
 function cuando(t) {
   if (t.tipo === 'extra') return t.cuando === 'semana' ? 'Una vez por semana' : 'Una vez al día';
-  if (t.cuando === 'semana') return 'Una vez por semana, hasta el viernes';
+  if (t.cuando === 'semana') return 'Una vez por semana, hasta el ' + cobro();
   const d = t.cuando.split(',');
   return d.length === 7 ? 'Todos los días' : LETRAS.filter(l => d.includes(l[0])).map(l => l[1]).join(' ');
 }
@@ -219,7 +223,7 @@ const opc = (l, v) => l.map(([k, t]) => `<option value="${esc(k)}" ${k === v ? '
 const VENTANAS = {
   salir: () => ventana('¿Salir de la app?', '<p>Tendrás que volver a entrar con Google.</p>', 'Salir', async () => {
     try { await llamar({ accion: 'salir' }); } catch { /* se borra igual en este móvil */ }
-    guardado.set('paga_token', null); S = null; tab = ''; pantallaEntrada(); return false;
+    guardado.set(K, null); S = null; tab = ''; pantallaEntrada(); return false;
   }),
   rechazar: b => ventana('No vale', '<label for="nota">Motivo, si quieres ponerlo</label><input id="nota" name="nota" maxlength="200">', 'No aprobar', f => hacer('revisar', { id: b.dataset.id, estado: 'rechazada', nota: f.nota })),
   pagar: () => {
@@ -233,7 +237,7 @@ const VENTANAS = {
   decidir: b => {
     const { persona, tarea, fecha, estado, titulo } = b.dataset;
     const ops = [['validada', 'Vale', 'No descuenta'], ['rechazada', 'No vale', 'Descuenta'], ['perdonada', 'Perdonar', 'No descuenta, aunque no esté hecha'],
-      ['', 'Sin decidir', 'Queda como la dejó ella']];
+      ['', 'Sin decidir', 'Vuelve a como estaba']];
     const ahora = DECIDIDO[estado] ? estado : '';
     ventana(esc(titulo), `<p class="nota">${dia(fecha)}</p><div class="ops">${ops.map(([k, t, n], i) => `<label><input type="radio" id="o${i}" name="estado" value="${k}" ${k === ahora ? 'checked' : ''}><span>${t}<small>${n}</small></span></label>`).join('')}</div>`, 'Guardar',
       f => hacer('resolver', { persona, tarea, fecha, estado: f.estado }));
@@ -242,9 +246,14 @@ const VENTANAS = {
     const h = S.hijas.find(x => x.id === sel), x = h.pagos[0];
     ventana('¿Deshacer el pago?', `<p>${eur(x.total)} a ${esc(h.nombre)}. El periodo se abre otra vez para que puedas cambiar tareas y extras. Después tendrás que marcarlo como pagado de nuevo.</p>`, 'Deshacer el pago', () => hacer('deshacerPago', { persona: h.id, fin: x.fin }));
   },
+  extraPor: () => {
+    const h = S.hijas.find(x => x.id === sel), l = S.tareas.filter(t => t.tipo === 'extra' && h.id in t.importes);
+    ventana('Apuntar extra a ' + esc(h.nombre), l.length ? `<p class="nota">Para cuando no lo marque desde su móvil. Queda aprobado y suma ya.</p><label for="cualextra">Extra hecho hoy</label><select id="cualextra" name="tarea">${opc(l.map(t => [t.id, t.titulo]))}</select>` : '<p>Todavía no hay extras. Añádelos en Tareas.</p>',
+      l.length ? 'Apuntar' : 'Entendido', f => l.length ? hacer('extraPor', { persona: h.id, tarea: f.tarea }) : true);
+  },
   ajuste: () => ventana('Añadir ajuste', '<p class="nota">Para algo puntual, como un adelanto o un premio.</p><label for="modo">Tipo</label><select id="modo" name="modo"><option value="1">Suma</option><option value="-1">Resta</option></select><label for="importe">Importe en euros</label><input id="importe" name="importe" inputmode="decimal" required><label for="nota">Motivo</label><input id="nota" name="nota" maxlength="80" required>', 'Añadir',
     f => hacer('ajuste', { persona: sel, importe: f.modo * Math.abs(f.importe.replace(',', '.')), nota: f.nota })),
-  dias: () => ventana('Perdonar días', `<p class="nota">Para vacaciones, exámenes o si está enferma. Esos días no descuentan nada.</p><div class="dos"><label>Desde<input type="date" id="desde" name="desde" value="${S.hoy}" required></label><label>Hasta<input type="date" id="hasta" name="hasta" value="${S.hoy}" required></label></div>`, 'Perdonar', f => hacer('perdonarDias', { persona: sel, ...f })),
+  dias: () => ventana('Perdonar días', `<p class="nota">Para vacaciones, exámenes o enfermedad. Esos días no descuentan nada.</p><div class="dos"><label>Desde<input type="date" id="desde" name="desde" value="${S.hoy}" required></label><label>Hasta<input type="date" id="hasta" name="hasta" value="${S.hoy}" required></label></div>`, 'Perdonar', f => hacer('perdonarDias', { persona: sel, ...f })),
   config: () => {
     const h = S.hijas.find(x => x.id === sel);
     ventana('Paga de ' + esc(h.nombre), `<label for="nombre">Nombre</label><input id="nombre" name="nombre" value="${esc(h.nombre)}" maxlength="30" required>
@@ -255,7 +264,7 @@ const VENTANAS = {
     const t = S.tareas.find(x => x.id === b.dataset.id) || { tipo: b.dataset.tipo, cuando: b.dataset.tipo === 'extra' ? 'dia' : '1,2,3,4,5,6,0', unidad: '€', importes: {}, para: '', titulo: '' };
     const bas = t.tipo === 'basica', dias = t.cuando === 'semana' ? ['1', '2', '3', '4', '5', '6', '0'] : t.cuando.split(',');
     ventana((t.id ? 'Editar ' : 'Añadir ') + (bas ? 'tarea básica' : 'extra'), `<label for="titulo">Tarea</label><input id="titulo" name="titulo" value="${esc(t.titulo)}" maxlength="80" required>
-      <label for="para">Para</label><select id="para" name="para">${opc([['', 'Las dos'], ...S.hijas.map(h => [h.id, h.nombre])], t.para)}</select>
+      <label for="para">Para</label><select id="para" name="para">${opc([['', juntos(S.hijas.map(h => h.nombre))], ...S.hijas.map(h => [h.id, h.nombre])], t.para)}</select>
       <div class="dos">${S.hijas.map(h => `<label data-de="${esc(h.id)}">${bas ? 'Descuenta' : 'Suma'} a ${esc(h.nombre)}<input id="i-${esc(h.id)}" name="i-${esc(h.id)}" inputmode="decimal" value="${String(t.importes[h.id] ?? '').replace('.', ',')}"></label>`).join('')}</div>
       <label for="unidad">En</label><select id="unidad" name="unidad">${opc([['€', 'Euros'], ['%', '% de su paga']], t.unidad)}</select>
       <label for="cada">Cada cuánto</label><select id="cada" name="cada">${opc([['dia', bas ? 'Los días que elija' : 'Una vez al día'], ['semana', 'Una vez por semana']], t.cuando === 'semana' ? 'semana' : 'dia')}</select>
